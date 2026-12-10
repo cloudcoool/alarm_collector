@@ -1,2 +1,2 @@
 # alarm_collector
-本项目有codex辅助开发，负责连接工厂内机台设备都数据库mysql，进行机台的警报数据采集，并通过nodered，以json格式进行数据上抛，后台通过nodered进行数据都接收
+本项目有codex辅助开发，负责连接工厂内机台设备都数据库mysql，进行机台的警报数据采集，并通过nodered，以json格式进行数据上抛，后台通过nodered进行数据的接收
