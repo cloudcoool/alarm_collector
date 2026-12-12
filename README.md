@@ -22,7 +22,8 @@ python -m venv .venv
 
 在「连接设置」选择 **自定义采集任务**，填入机台的 MySQL 地址、端口、数据库名和只读账号，点击「测试连接」。右侧填写 Node-RED 的 `HTTP In` 节点部署后的完整 POST 地址。比如节点路径是 `/production`，本机演示接口就填 `http://127.0.0.1:1880/production`。远程部署时分别填写机台和 Node-RED 服务器的实际地址。
 
-![连接设置界面，左侧配置机台 MySQL，右侧配置 Node-RED 接口和首次采集范围](docs/images/connection.png)
+![连接设置界面，左侧配置机台 MySQL，右侧配置 Node-RED 接口和首次采集范围]<img width="1050" height="686" alt="connection" src="https://github.com/user-attachments/assets/5db8689d-37cf-411b-a5e8-21d499588b0d" />
+
 
 首次使用默认只采启动后的新增数据。需要补采历史时，在该任务第一次启动前选「包括现存的历史数据」。任务设置中可覆盖默认接口地址。
 
@@ -37,7 +38,8 @@ python -m venv .venv
 | `production_log.recorded_at` | `time` | `prod_time` |
 | `parts.name` | `part` | `prod_part` |
 
-![采集任务界面，展示生产履历的栏位映射、统一键名前缀和上报 JSON 预览](docs/images/mapping.png)
+![采集任务界面，展示生产履历的栏位映射、统一键名前缀和上报 JSON 预览]<img width="1050" height="990" alt="mapping" src="https://github.com/user-attachments/assets/f0f7a9ac-eb24-403e-9ecb-2eb975b8a026" />
+
 
 点击「预览 JSON」，可以看到这条履历的发送内容。
 
