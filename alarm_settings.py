@@ -11,14 +11,15 @@ from pathlib import Path
 
 
 APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-SETTINGS_FILE = APP_DIR / "device_settings.json"
-STATE_FILE = APP_DIR / "alarm_progress.sqlite3"
+SETTINGS_FILE = APP_DIR / "collector_v2.json"
+STATE_FILE = APP_DIR / "collector_v2.sqlite3"
 DEFAULTS = {
     "device_id": "", "node_url": "", "node_token": "",
     "mysql_host": "", "mysql_port": 3306, "mysql_read_timeout": 30, "mysql_database": "scadadata",
     "mysql_user": "", "mysql_password": "", "table": "", "id_column": "",
     "code_column": "", "description_column": "", "active_column": "", "inactive_column": "",
     "interval": 5, "send_interval": 3, "start_mode": "latest",
+    "mode": "mapped", "tasks": [],
 }
 _SECRETS = ("mysql_password", "node_token")
 
@@ -65,6 +66,8 @@ def load_settings():
                 raise ValueError("配置中的凭据格式错误。")
             value = _protect(base64.b64decode(value[6:], validate=True), decrypt=True).decode("utf-8")
         cfg[key] = value
+    if cfg["mode"] not in ("mapped", "alarm") or not isinstance(cfg["tasks"], list):
+        raise ValueError("配置中的采集模式或任务列表无效。")
     return cfg
 
 

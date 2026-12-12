@@ -1,8 +1,9 @@
-"""机台警报采集桌面界面。"""
+"""机台数据采集器 2.0 桌面界面。"""
 
 import json
 import queue
 import threading
+import time
 import tkinter as tk
 from datetime import datetime
 from tkinter import font as tkfont
@@ -10,6 +11,9 @@ from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
 
 import alarm_collector as collector
+import mapped_source
+import mapped_runner
+from mapping_panel import MappingPanel
 from alarm_settings import DEFAULTS, STATE_FILE, load_settings, save_settings
 
 
@@ -25,8 +29,7 @@ COLUMNS = (
 class CollectorWindow:
     def __init__(self, root, settings):
         self.root = root
-        self.values = {key: tk.StringVar(value=settings[key]) for key in DEFAULTS}
-        self.saved_form = self._form_values()
+        self.values = {key: tk.StringVar(value=settings[key]) for key in DEFAULTS if key != "tasks"}
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.mode = "idle"
@@ -36,17 +39,20 @@ class CollectorWindow:
         self.table_preview_window = None
         self.log_lines = 0
         self.status = tk.StringVar(value="就绪")
-        self.notice = tk.StringVar(value="配置连接和警报栏位后，即可预览或开始采集。")
-        self._build()
+        self.elapsed = tk.StringVar(value="00:00:00")
+        self.run_started_at = None
+        self.notice = tk.StringVar(value="配置机台连接后，在「采集任务」选择来源表和要上报的栏位。")
+        self._build(settings["tasks"])
+        self.saved_form = self._form_values()
         self._set_mode("idle")
         root.protocol("WM_DELETE_WINDOW", self._close)
         root.after(80, self._receive)
 
-    def _build(self):
+    def _build(self, tasks):
         root = self.root
-        root.title("机台警报采集")
-        width = min(1000, root.winfo_screenwidth() - 36)
-        height = min(690, root.winfo_screenheight() - 80)
+        root.title("机台数据采集器 2.0")
+        width = min(1200, root.winfo_screenwidth() - 36)
+        height = min(835, root.winfo_screenheight() - 80)
         root.geometry(f"{width}x{height}")
         root.minsize(min(width, 660), min(height, 450))
         root.configure(bg="#f3f6f7")
@@ -75,19 +81,42 @@ class CollectorWindow:
 
         header = tk.Frame(root, bg="#173840", padx=20, pady=12)
         header.grid(row=0, column=0, sticky="ew")
-        tk.Label(header, text="机台警报采集", fg="white", bg="#173840",
+        tk.Label(header, text="机台数据采集器 2.0", fg="white", bg="#173840",
                  font=(font[0], 16, "bold")).pack(side="left")
         tk.Label(header, textvariable=self.status, bg="#23505a", fg="#e8ffff",
                  padx=12, pady=4).pack(side="right")
+        tk.Label(header, textvariable=self.elapsed, font=("Consolas", 12),
+                 fg="white", bg="#173840").pack(side="right", padx=(4, 16))
+        tk.Label(header, text="本次运行时间", fg="#d5e7e9", bg="#173840").pack(side="right")
 
         self.tabs = ttk.Notebook(root)
         self.tabs.grid(row=1, column=0, padx=14, pady=(12, 4), sticky="nsew")
         connections = self._scroll_page("连接设置")
+        task_page = self._scroll_page("采集任务")
         mappings = self._scroll_page("警报栏位")
+        self.task_tab = self.tabs.tabs()[1]
+        self.alarm_tab = self.tabs.tabs()[2]
         self.logs_tab = ttk.Frame(self.tabs, padding=12)
         self.tabs.add(self.logs_tab, text="采集记录")
-        self._connections(connections)
+        mode = ttk.Frame(connections)
+        mode.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(mode, text="采集模式").pack(side="left", padx=(0, 12))
+        for value, label in (("mapped", "自定义采集任务"), ("alarm", "原版警报接口")):
+            radio = ttk.Radiobutton(mode, text=label, value=value, variable=self.values["mode"],
+                                    command=self._switch_mode)
+            radio.pack(side="left", padx=(0, 12))
+            self.controls.append(radio)
+        sources = ttk.Frame(connections)
+        sources.grid(row=1, column=0, sticky="ew")
+        connections.columnconfigure(0, weight=1)
+        self._connections(sources)
         self._mappings(mappings)
+        self.mapping_panel = MappingPanel(task_page, tasks, self._mapped_action, self._close_table_preview)
+        self.mapping_panel.pack(fill="both", expand=True)
+        for key in ("mysql_host", "mysql_port", "mysql_database", "mysql_user", "mysql_password"):
+            self.values[key].trace_add("write", lambda *_: self.mapping_panel.clear_metadata())
+        for key in ("node_url", "node_token"):
+            self.values[key].trace_add("write", lambda *_: self.mapping_panel.invalidate_preview())
         self.logs = self._viewer(self.logs_tab, height=8)
         self.logs_tab.columnconfigure(0, weight=1)
         self.logs_tab.rowconfigure(0, weight=1)
@@ -98,7 +127,9 @@ class CollectorWindow:
         ttk.Label(bottom, textvariable=self.notice, anchor="w", wraplength=450).grid(
             row=0, column=0, sticky="ew", padx=(0, 8))
         self._action(bottom, "保存设置", self._save).grid(row=0, column=1, padx=(0, 6))
-        self._action(bottom, "开始采集", self._start, style="Start.TButton").grid(row=0, column=2)
+        self.start_button = self._action(bottom, "开始采集", self._start, style="Start.TButton")
+        self.start_button.grid(row=0, column=2)
+        self._switch_mode()
         self.stop_button = ttk.Button(bottom, text="停止", command=self._stop)
         self.stop_button.grid(row=0, column=3, padx=(6, 0))
         bottom.bind("<Configure>", lambda e: bottom.winfo_children()[0].configure(
@@ -116,8 +147,24 @@ class CollectorWindow:
         canvas.configure(yscrollcommand=scroll.set)
         frame = ttk.Frame(canvas, padding=10)
         item = canvas.create_window(0, 0, window=frame, anchor="nw")
-        frame.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
+        last_region = None
+        last_width = None
+
+        def size_content(_):
+            nonlocal last_region
+            region = canvas.bbox(item)
+            if region != last_region:
+                last_region = region
+                canvas.configure(scrollregion=region)
+
+        def size_viewport(event):
+            nonlocal last_width
+            if event.width != last_width:
+                last_width = event.width
+                canvas.itemconfigure(item, width=event.width)
+
+        frame.bind("<Configure>", size_content)
+        canvas.bind("<Configure>", size_viewport)
 
         def scroll_page(event):
             target = str(event.widget)
@@ -157,6 +204,14 @@ class CollectorWindow:
         self.controls.append(button)
         return button
 
+    def _switch_mode(self):
+        mapped = self.values["mode"].get() == "mapped"
+        self.tabs.hide(self.alarm_tab if mapped else self.task_tab)
+        self.tabs.add(self.task_tab if mapped else self.alarm_tab)
+        if hasattr(self, "start_button"):
+            self.start_button.configure(text="启动全部任务" if mapped else "开始警报采集")
+        self._close_table_preview()
+
     def _connections(self, frame):
         db = self._panel(frame, "机台 MySQL", 0)
         self._entry(db, 0, "mysql_host", "主机名或 IP")
@@ -169,14 +224,14 @@ class CollectorWindow:
             row=12, column=0, sticky="w", pady=(10, 2))
 
         target = self._panel(frame, "Node-RED 上报", 1)
-        self._entry(target, 0, "device_id", "设备编号（可选）")
-        self._entry(target, 1, "node_url", "接口完整地址（HTTP POST）")
-        self._entry(target, 2, "node_token", "Bearer 令牌（可选）", secret=True)
+        self._entry(target, 0, "device_id", "设备编号（原版警报模式选用）")
+        self._entry(target, 1, "node_url", "默认接口完整地址（HTTP POST）")
+        self._entry(target, 2, "node_token", "共用 Bearer 令牌（可选，发送至各任务接口）", secret=True)
         self._entry(target, 3, "interval", "MySQL 轮询间隔（秒）")
         self._entry(target, 4, "send_interval", "最短上报间隔（秒，0 表示不额外等待）")
         ttk.Label(target, text="首次采集范围", style="Field.TLabel").grid(row=10, column=0, sticky="w")
-        for row, (key, text) in enumerate((("latest", "从启动时起采集新增警报"),
-                                            ("history", "包括现存的历史警报")), 11):
+        for row, (key, text) in enumerate((("latest", "从启动时起采集新增数据"),
+                                            ("history", "包括现存的历史数据")), 11):
             radio = ttk.Radiobutton(target, text=text, value=key, variable=self.values["start_mode"],
                                     style="Panel.TRadiobutton")
             radio.grid(row=row, column=0, sticky="w", pady=2)
@@ -252,10 +307,10 @@ class CollectorWindow:
             return f"0x{prefix}…（{len(value)} 字节）" if len(value) > 32 else "0x" + prefix
         return str(value).replace("\x00", r"\0").replace("\r", r"\r").replace("\n", r"\n").replace("\t", r"\t")
 
-    def _show_table_preview(self, names, rows):
+    def _show_table_preview(self, names, rows, title=None, summary=None):
         self._close_table_preview()
         window = self.table_preview_window = tk.Toplevel(self.root)
-        window.title(f"{self.values['mysql_database'].get()}.{self.values['table'].get()} · 最近发生的警报")
+        window.title(title or f"{self.values['mysql_database'].get()}.{self.values['table'].get()} · 最近发生的警报")
         window.transient(self.root)
         window.protocol("WM_DELETE_WINDOW", self._close_table_preview)
         width = min(1040, window.winfo_screenwidth() - 50)
@@ -266,7 +321,8 @@ class CollectorWindow:
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
         time_column = self.values["active_column"].get().strip()
-        summary = f"按「{time_column}」从新到旧排列，显示 {len(rows)} 条警报。" if rows else "暂无可按发生时间预览的警报。"
+        if summary is None:
+            summary = f"按「{time_column}」从新到旧排列，显示 {len(rows)} 条警报。" if rows else "暂无可按发生时间预览的警报。"
         ttk.Label(panel, text=summary).grid(row=0, column=0, sticky="w", pady=(0, 8))
         ids = [f"col_{index}" for index in range(len(names))]
         grid = ttk.Treeview(panel, show="headings", columns=ids)
@@ -330,7 +386,22 @@ class CollectorWindow:
         self.logs.see("end")
         self.logs.configure(state="disabled")
 
+    def _refresh_elapsed(self):
+        if self.run_started_at is None:
+            return
+        minutes, seconds = divmod(int(time.monotonic() - self.run_started_at), 60)
+        hours, minutes = divmod(minutes, 60)
+        display = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        if display != self.elapsed.get():
+            self.elapsed.set(display)
+
     def _set_mode(self, mode):
+        if mode == "running" and self.run_started_at is None:
+            self.run_started_at = time.monotonic()
+            self.elapsed.set("00:00:00")
+        elif mode == "idle" and self.run_started_at is not None:
+            self._refresh_elapsed()
+            self.run_started_at = None
         self.mode = mode
         labels = {"idle": "就绪", "query": "读取中", "running": "采集中",
                   "sending": "测试发送中", "stopping": "正在停止"}
@@ -338,19 +409,21 @@ class CollectorWindow:
         for widget in self.controls:
             widget.state(["!disabled"] if mode == "idle" else ["disabled"])
         self.stop_button.state(["!disabled"] if mode == "running" else ["disabled"])
+        self.mapping_panel.set_busy(mode != "idle")
         self._sync_preview_controls()
 
     def _form_values(self):
-        return {key: variable.get() for key, variable in self.values.items()}
+        return {**{key: variable.get() for key, variable in self.values.items()},
+                "tasks": self.mapping_panel.tasks()}
 
     def _settings(self, action):
-        cfg = {key: value if key in ("mysql_password", "node_token") else value.strip()
+        cfg = {key: value if key in ("mysql_password", "node_token", "tasks") else value.strip()
                for key, value in self._form_values().items()}
         numeric_fields = [
             ("mysql_port", "MySQL 端口", 1, 65535),
             ("mysql_read_timeout", "MySQL 读取超时", 1, 600),
         ]
-        if action in ("save", "run"):
+        if action in ("save", "run", "mapped_run"):
             numeric_fields.extend([
                 ("interval", "MySQL 轮询间隔", 1, None),
                 ("send_interval", "最短上报间隔", 0, 3600),
@@ -427,6 +500,81 @@ class CollectorWindow:
         self.notice.set("正在验证 MySQL 连接和数据库名…" if action == "connection" else "正在从机台 MySQL 读取数据…")
         self._launch(action, lambda: jobs[action](cfg))
 
+    def _mapped_action(self, action, argument=None):
+        if self.mode != "idle":
+            return
+        if action == "start_current":
+            self._start_current()
+            return
+        panel = self.mapping_panel
+        task = panel.current_task()
+        if action == "send":
+            draft = panel.editor_text()
+            endpoint = {"node_url": task["node_url"].strip() or self.values["node_url"].get().strip(),
+                        "node_token": self.values["node_token"].get()}
+            self._set_mode("sending")
+            self.notice.set("正在发送编辑框内的 JSON…")
+            self._launch("mapped_send", lambda: collector.send_preview(endpoint, draft))
+            return
+        try:
+            cfg = self._settings("mapped_query")
+            if action == "columns":
+                cfg["table"] = argument
+                operation = lambda: (argument, collector.list_columns(cfg))
+            elif action == "tables":
+                operation = lambda: collector.list_tables(cfg)
+            elif action == "search_tables":
+                operation = lambda: collector.search_tables(cfg, argument)
+            elif action == "raw":
+                table = collector.quote_identifier(task["table"])
+                order_names = list(dict.fromkeys(c for c in (task["order_column"], task["id_column"]) if c))
+                order = ", ".join(collector.quote_identifier(name) + " DESC" for name in order_names)
+                sql = f"SELECT * FROM {table}" + (f" ORDER BY {order}" if order else "") + " LIMIT 20"
+
+                def operation():
+                    with collector.open_mysql(cfg, "预览主表") as conn, conn.cursor() as cursor:
+                        cursor.execute(sql, ())
+                        return [column[0] for column in cursor.description], cursor.fetchall()
+            elif action in ("preview", "rows"):
+                read = mapped_source.preview if action == "preview" else mapped_source.preview_rows
+                operation = lambda: read(cfg, task)
+            else:
+                raise ValueError("无法识别此任务操作。")
+        except (KeyError, ValueError) as error:
+            self._error(error)
+            return
+        self._set_mode("query")
+        self.notice.set("正在读取机台 MySQL…")
+        self._launch("mapped_" + action, operation)
+
+    def _mapped_result(self, action, result):
+        panel = self.mapping_panel
+        if action in ("tables", "search_tables"):
+            panel.set_tables(result)
+            self.notice.set(f"找到 {len(result)} 张表，可从表名下拉框选择。")
+        elif action == "columns":
+            table, columns = result
+            panel.set_columns(table, columns)
+            self.notice.set(f"已读取 {table} 的 {len(columns)} 个栏位。")
+        elif action == "preview":
+            panel.show_preview(result)
+            self.notice.set("可编辑这条 JSON 后测试发送。" if result is not None else "表中暂无数据。")
+        elif action in ("raw", "rows"):
+            names, rows = result
+            task = panel.current_task()
+            if action == "raw":
+                panel.set_columns(task["table"], names)
+            order = task["order_column"] or task["id_column"]
+            detail = f"按 {order} 降序" if order else "未设置排序，显示样本"
+            label = "主表原始栏位" if action == "raw" else "映射后的栏位"
+            self._show_table_preview(names, rows, f'{task["table"]} · {label}', f"{detail}，共 {len(rows)} 行。")
+            self.notice.set(f"已预览 {len(rows)} 行。")
+        elif action == "send":
+            status, body = result
+            panel.show_reply(f"HTTP {status}", self._redact(body).replace("\x00", r"\0") or "（响应正文为空）")
+            self.notice.set(f"测试请求返回 HTTP {status}。")
+            self._log(self.notice.get())
+
     def _send_preview(self):
         if self.mode != "idle" or not self._has_preview:
             return
@@ -439,9 +587,20 @@ class CollectorWindow:
         self._text(self.reply_text, "")
         self._launch("send_preview", lambda: collector.send_preview(cfg, draft))
 
-    def _start(self):
+    def _start_current(self):
+        self._start(current_only=True)
+
+    def _start(self, *, current_only=False):
+        mapped = self.values["mode"].get() == "mapped"
+        if self.mode != "idle" or (current_only and not mapped):
+            return
         try:
-            cfg = self._settings("run")
+            cfg = self._settings("mapped_run" if mapped else "run")
+            run_cfg = cfg
+            if current_only:
+                run_cfg = {**cfg, "tasks": [self.mapping_panel.current_task()]}
+            if mapped:
+                mapped_runner.validate_config(run_cfg)
             save_settings(cfg)
         except Exception as error:
             self._error(error)
@@ -450,10 +609,17 @@ class CollectorWindow:
         self.stop_event = threading.Event()
         self._set_mode("running")
         self.tabs.select(self.logs_tab)
-        self.notice.set("采集进行中，可在采集记录查看回执。")
-        self._log("正在开始采集。")
-        self._launch("run", lambda: collector.run(
-            cfg, STATE_FILE, self.stop_event, lambda msg: self.events.put(("log", msg, None))))
+        if current_only:
+            scope = f"当前任务「{run_cfg['tasks'][0]['name']}」"
+        elif mapped:
+            scope = f"全部 {len(run_cfg['tasks'])} 个任务"
+        else:
+            scope = "原版警报采集"
+        self.notice.set(f"正在运行{scope}。")
+        self._log(f"已启动{scope}。")
+        runner = mapped_runner.run if mapped else collector.run
+        self._launch("run", lambda: runner(
+            run_cfg, STATE_FILE, self.stop_event, lambda msg: self.events.put(("log", msg, None))))
 
     def _launch(self, action, operation):
         def work():
@@ -466,6 +632,7 @@ class CollectorWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def _receive(self):
+        self._refresh_elapsed()
         for _ in range(100):
             try:
                 event, action, result = self.events.get_nowait()
@@ -479,21 +646,27 @@ class CollectorWindow:
                 self.root.destroy()
                 return
             if event == "error":
+                if action == "mapped_send":
+                    self.mapping_panel.show_reply("测试发送未完成", self._redact(str(result)))
                 if action == "send_preview":
                     self.reply_title.set("测试发送未完成")
                     self._text(self.reply_text, self._redact(str(result)))
                 self._error(result)
                 if action in ("tables", "search_tables") and isinstance(result, ConnectionError):
-                    self.tabs.select(1)
+                    self.tabs.select(self.alarm_tab)
                     self.notice.set("可用同一 ODBC 数据源在数据库客户端查看表名，再手动输入完整表名读取栏位。")
                 continue
-            if action == "connection":
-                self.tabs.select(1)
+            if action.startswith("mapped_"):
+                self._mapped_result(action[7:], result)
+            elif action == "connection":
+                mapped = self.values["mode"].get() == "mapped"
+                self.tabs.select(self.task_tab if mapped else self.alarm_tab)
                 self.notice.set(f"已连接数据库 {result}。已知完整表名时可直接读取栏位，也可按关键字查表。")
-                self.table_box.focus_set()
+                if not mapped:
+                    self.table_box.focus_set()
             elif action == "tables":
                 self.table_box.configure(values=result)
-                self.tabs.select(1)
+                self.tabs.select(self.alarm_tab)
                 self.notice.set(f"已读取 {len(result)} 个表名。选择警报表后点击“读取栏位”。")
             elif action == "search_tables":
                 self.table_box.configure(values=result)
